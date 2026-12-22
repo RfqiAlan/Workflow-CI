@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "MLProject/**"
+      - "requirements.txt"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci
+  cancel-in-progress: false
+
+env:
+  MLFLOW_TRACKING_URI: file:${{ github.workspace }}/mlruns
+  IMAGE: telco-churn
+
+jobs:
+  train:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12.7
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.7"
+
+      - name: Check Env
+        run: |
+          python --version
+          docker --version
+          ls -R MLProject
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run mlflow project
+        run: mlflow run MLProject --env-manager=local
+
+      - name: Get latest MLflow run_id
+        run: |
+          RUN_ID=$(python -c "import mlflow; print(mlflow.search_runs(search_all_experiments=True, filter_string=\"status = 'FINISHED'\", order_by=['start_time DESC'], max_results=1).run_id[0])")
+          echo "RUN_ID=$RUN_ID" >> "$GITHUB_ENV"
+          echo "Run ID: $RUN_ID"
+
+      - name: Upload to GitHub
+        run: |
+          rm -rf artifacts
+          mlflow artifacts download --run-id "$RUN_ID" --dst-path artifacts
+          echo "$RUN_ID" > artifacts/run_id.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artifacts
+          git commit -m "Simpan artefak model run $RUN_ID"
+          git push
+
+      - name: Build Docker Model
+        run: mlflow models build-docker --model-uri "runs:/$RUN_ID/model" --name "$IMAGE" --env-manager local
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Tag Docker Image
+        run: |
+          docker tag "$IMAGE" "${{ secrets.DOCKERHUB_USERNAME }}/$IMAGE:latest"
+          docker tag "$IMAGE" "${{ secrets.DOCKERHUB_USERNAME }}/$IMAGE:${{ github.sha }}"
+
+      - name: Push Docker Image
+        run: docker push --all-tags "${{ secrets.DOCKERHUB_USERNAME }}/$IMAGE"
